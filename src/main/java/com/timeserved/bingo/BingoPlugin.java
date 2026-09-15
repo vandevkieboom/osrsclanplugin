@@ -18,7 +18,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.ScheduledExecutorService;
@@ -338,7 +337,6 @@ public class BingoPlugin extends Plugin
 		consecutivePollFailures = 0;
 		pollIntervalMillis = POLL_INTERVAL_DEFAULT_MILLIS;
 		lastBoardFetchAt = 0L;
-		lastMyTeamFetchAt = 0L;
 		myTeamId = null;
 		panelWasVisible = false;
 		lastBoard = null;
@@ -610,26 +608,6 @@ public class BingoPlugin extends Plugin
 	 */
 	private volatile String myTeamId;
 
-	private volatile long lastMyTeamFetchAt;
-
-	/**
-	 * Team assignment happens before an event rather than during one, so this
-	 * does not need to be prompt - it needs to eventually be right, at
-	 * negligible cost.
-	 */
-	private static final long MY_TEAM_REFRESH_MILLIS = 30 * 60_000L;
-
-	/**
-	 * Floor on how often a board-marker change may force an early team
-	 * re-check (see onPolled). Without it, a busy event - where the marker
-	 * moves on every submission and approval, not just roster edits - turns
-	 * "check when something changed" into "check on every poll" against an
-	 * endpoint that cannot be cached. Five minutes still notices a roster
-	 * change far faster than the half-hour timer above, while capping the
-	 * worst case at twelve checks an hour per player instead of sixty.
-	 */
-	private static final long MY_TEAM_REFRESH_ON_CHANGE_MILLIS = 5 * 60_000L;
-
 	/**
 	 * How long the plugin will go without re-fetching the board while the
 	 * sidebar panel is closed.
@@ -739,20 +717,21 @@ public class BingoPlugin extends Plugin
 		boolean wasActive = bingoActive;
 		bingoActive = result.bingoActive;
 
-		// An event just started. Team membership is only ever checked while
-		// bingo is active (see maybeRefreshMyTeam), so at this exact moment
-		// every online client is holding whatever it last knew - which for the
-		// normal run-up to an event ("build the teams, then flip the switch")
-		// is "no team", and the bingo nav icon is hidden on that basis. Without
-		// this the icon would not appear until the throttle happened to lapse,
-		// leaving members who *are* on a team unable to see the board and no
-		// obvious fix but restarting the client. Clearing the marker makes the
-		// very next poll re-ask, so flipping the switch reaches everyone within
-		// about a minute, which is what the 30-minutes-before-start routine
-		// assumes. Costs one request per client per event.
+		// An event just started. Team membership is only ever refreshed at
+		// startup, on a key change, or right here - never on a recurring timer
+		// or in response to the board marker moving (see the removed
+		// maybeRefreshMyTeam/MY_TEAM_REFRESH_ON_CHANGE_MILLIS machinery this
+		// replaced). At this exact moment every online client is holding
+		// whatever it last knew - which for the normal run-up to an event
+		// ("build the teams, then flip the switch") is "no team", and the
+		// bingo nav icon is hidden on that basis. Re-checking here, once, is
+		// what makes flipping the switch reach everyone within about a
+		// minute, which is what the 30-minutes-before-start routine assumes.
+		// Costs one request per online client, exactly once per event start,
+		// not a recurring cost of any kind.
 		if (bingoActive && !wasActive)
 		{
-			lastMyTeamFetchAt = 0L;
+			refreshMyTeam();
 		}
 
 		// The nav icon now tracks whether an event is running, not just team
@@ -768,27 +747,20 @@ public class BingoPlugin extends Plugin
 
 		if (bingoActive)
 		{
-			// Re-check team membership when the board marker moves, not only on
-			// the slow timer: roster edits bump it (there is a trigger on the
-			// users table for exactly this), so an add or removal is picked up
-			// within a poll or two instead of up to half an hour later.
-			//
-			// Floored, though, and that floor is the whole reason this isn't
-			// just "clear the throttle": board_changed_at moves on every
-			// submission and every approval too, not only roster edits, and
-			// this signal cannot tell those apart. During a busy event with a
-			// hundred-plus active players the marker moves almost every minute,
-			// so an unfloored version had every online client re-checking its
-			// team on nearly every poll - roughly thirty times more often than
-			// the timer it replaced, against the one endpoint here that is
-			// per-member and therefore uncacheable, where every single call is
-			// a real function invocation and a real database read.
-			if (!Objects.equals(result.boardChangedAt, lastBoardStamp)
-				&& System.currentTimeMillis() - lastMyTeamFetchAt >= MY_TEAM_REFRESH_ON_CHANGE_MILLIS)
-			{
-				lastMyTeamFetchAt = 0L;
-			}
-			maybeRefreshMyTeam();
+			// Deliberately NOT re-checked here on any timer or on the board
+			// marker moving. That used to re-ask "am I still on my team?" for
+			// every online client every time board_changed_at moved for ANY
+			// reason - which, on a busy event, means every single drop
+			// submission and every admin approval, clan-wide, triggered this
+			// per-member, uncacheable, real-database-read endpoint for
+			// everyone online, not just whoever's team actually changed. A
+			// roster genuinely changing mid-event is rare and already against
+			// this clan's own rules ("rosters lock once the event starts");
+			// see startUp()/onConfigChanged("apiKey")/the bingo-just-started
+			// branch above for the only three moments this is ever asked.
+			// Someone added to or moved off a team mid-event needs to restart
+			// their client to pick it up - a real, known tradeoff, not an
+			// oversight.
 			if (shouldRefreshBoard(result.boardChangedAt))
 			{
 				refreshBoard(result.boardChangedAt);
@@ -852,23 +824,18 @@ public class BingoPlugin extends Plugin
 	}
 
 	/**
-	 * Throttled purely on elapsed time, and that is the whole point of it.
-	 *
-	 * <p>An earlier version skipped only when a team id was already known,
-	 * which meant everybody who is *not* in the bingo - most of the clan, most
-	 * of the year - re-asked on every single poll and got the same "no team"
-	 * answer forever. Exactly the wrong people paying exactly the most.
+	 * Only ever called from startUp(), onConfigChanged("apiKey"), and the
+	 * bingo-just-started branch of onPolled() - never on a recurring timer,
+	 * and never in response to the board marker moving. That used to also
+	 * happen on any board change, which meant every drop submission and every
+	 * admin approval, clan-wide, made every online client re-ask this
+	 * per-member, uncacheable endpoint whether its own team had changed -
+	 * almost always to learn it hadn't. Team assignment happens before an
+	 * event, not during one, and this clan's own rules already say rosters
+	 * lock once it starts, so checking once, at the moments membership can
+	 * actually change for a given client, is enough. Someone added to or
+	 * moved off a team mid-event needs to restart their client to pick it up.
 	 */
-	private void maybeRefreshMyTeam()
-	{
-		if (lastMyTeamFetchAt != 0L
-			&& System.currentTimeMillis() - lastMyTeamFetchAt < MY_TEAM_REFRESH_MILLIS)
-		{
-			return;
-		}
-		refreshMyTeam();
-	}
-
 	private void refreshMyTeam()
 	{
 		String apiKey = config.apiKey().trim();
@@ -878,7 +845,6 @@ public class BingoPlugin extends Plugin
 			updateNavVisibility();
 			return;
 		}
-		lastMyTeamFetchAt = System.currentTimeMillis();
 		api.fetchMyTeam(
 			apiKey,
 			result -> {

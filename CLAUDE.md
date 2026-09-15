@@ -60,11 +60,47 @@ and often still says 1, so after the first drop the check went false and
 auto-submission died for the rest of the event. `status` is computed
 server-side from whichever rule that tile actually uses.
 
-**Team membership is re-checked when the board marker moves**, not every 30
-minutes. Roster edits bump it (there's a trigger on the users table for exactly
-that), so an add or removal is picked up on the next poll rather than up to half
-an hour later — and between changes it isn't asked for at all. That endpoint is
-per-member and therefore uncacheable: every call is a real database read.
+> **Superseded 2026-09-15 - the "re-check when the board marker moves" design
+> below was removed entirely, not tuned. Read this before reintroducing
+> anything like it.**
+>
+> board_changed_at moves on every submission and every approval, not only on
+> a roster edit, and this signal can't tell those apart. On a real event with
+> dozens of concurrent participants, that meant every single drop, clan-wide,
+> made every online client re-ask this per-member, uncacheable, real-database
+> read - whether or not its own team had anything to do with the change. A
+> floor (5 minutes) was added at one point to cap the damage, and still left
+> up to twelve of these per player per hour, entirely decoupled from whether
+> anyone's roster had actually changed. Traced live during the clan's
+> September event to a large share of why Neon's compute was staying
+> continuously awake even with no xp/kc tiles in play at all - this had
+> nothing to do with goal tracking, it happened purely from ordinary item
+> drops being submitted.
+>
+> `refreshMyTeam()` is now called from exactly three places, and only these
+> three: `startUp()`, `onConfigChanged("apiKey")`, and once inside `onPolled()`
+> the moment `bingoActive` flips from false to true. It is never called on a
+> recurring timer and never in response to `boardChangedAt`. `maybeRefreshMyTeam`,
+> `lastMyTeamFetchAt`, `MY_TEAM_REFRESH_MILLIS`, and `MY_TEAM_REFRESH_ON_CHANGE_MILLIS`
+> are all gone.
+>
+> **The real tradeoff, stated plainly:** someone added to a team, or moved
+> between teams, mid-event, will not be noticed by their own already-running
+> client at all - not eventually, not on some slower cadence, not at all -
+> until they restart it. Before this, the board is never fetched for them
+> (see `shouldRefreshBoard`'s `myTeamId == null` gate), so their item-id watch
+> list stays empty and drops go undetected with no error and nothing to
+> notice. This is an accepted, deliberate cost, not an oversight: team
+> assignment happens before an event under this clan's own rules ("rosters
+> lock once the event starts, contact an admin for a swap"), so the case this
+> removal actually breaks is already meant to be rare and admin-mediated. Tell
+> anyone added or moved mid-event to restart their client before playing -
+> that instruction has to be explicit and given every time, there is no
+> automatic fallback catching it if they forget.
+
+**Team membership used to be re-checked when the board marker moved**, not
+every 30 minutes. See the box above - this section is history now, not the
+current design.
 
 **The nav icon requires `bingoActive`.** Rosters survive a board reset, so
 between events a previous participant otherwise kept the board on screen
