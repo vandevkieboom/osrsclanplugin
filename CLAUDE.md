@@ -801,6 +801,102 @@ were deliberately dropped, not abandoned mid-flight for lack of time.
       admin broadcast notifications still arrive within about a minute -
       these must not be affected by the bingo-active backoff at all.
 
+## 2026-09-16/17: drop emote dropdown, capture delay, ground item lootbeams restored
+
+Three changes landed together and interacted with each other more than
+expected - worth reading as one story, not three independent features.
+
+**`DropEmote` (config: "Emote on bingo drop")** replaces the old fixed
+"Crab dance on bingo drop" boolean with a dropdown of real animations, each
+id verified against the actual `net.runelite.api.gameval.AnimationID`
+constants this project depends on (`javap`'d out of the real dependency
+jar, not guessed): Off, Crab dance (`HUMAN_EMOTE_CRABDANCE`), Dance
+(`EMOTE_DANCE`), Headbang (`EMOTE_DANCE_HEADBANG`), Jig
+(`EMOTE_DANCE_SCOTTISH` - Jagex's internal name for it), Flex
+(`EMOTE_FLEX`), Air guitar, Party (default), Rabbit hop
+(`RABBIT_EMOTE`), Achievement diary (`DIARY_EMOTE_PLAYERANIM`). Three of
+these also play a real companion particle effect via
+`Actor#createSpotAnim` - Air guitar, Party (the confetti burst) and
+Achievement diary - since those three are the only ones that actually pair
+an animation with a separate graphic in the real game; the rest are
+genuinely pose-only, same as the vanilla emote. `createSpotAnim`'s first
+argument is an arbitrary caller-owned key into the actor's own spotanim
+table, not a real game id - deliberately a large, unusual constant
+(`DROP_EMOTE_SPOTANIM_KEY`) rather than something like `0`, since the game's
+own effects (poison, vengeance, etc.) share that same table under keys this
+plugin has no visibility into.
+
+**Real bug, shipped and caught same-day**: `DropEmote` was originally
+declared package-private. `BingoConfig` is a `public interface`, so
+`ConfigManager` backs it with a `java.lang.reflect.Proxy` living in the
+JDK's own `com.sun.proxy` package - every other config method returns a
+plain public JDK type (`boolean`/`String`/`Color`), so this had never come
+up before. A package-private return type crashed that proxy with an
+`IllegalAccessError` the instant `dropEmote()` was actually called, which
+for this config method is every single bingo drop - a 100%-reproducible
+client crash on drop, only caught because `./gradlew runClient`'s console
+log showed the exception; compiling clean gives zero signal here, since
+javac only checks visibility within the same source tree, not against a
+dynamically-generated proxy class in a different package. **Any future
+custom type used as a `BingoConfig` return type must be `public`,
+full stop.**
+
+**Ground item lootbeams restored** (`BingoLootbeam`, a real 3D beam,
+licensed verbatim from RuneLite's own bundled Ground Items plugin's
+`Lootbeam` since that class is package-private) - previously removed,
+brought back from git history unchanged. The tile-name text overlay that
+used to accompany it (`BingoGroundItemsOverlay`) was deliberately **not**
+restored: anyone running RuneLite's own Ground Items plugin already gets
+the item's name labelled on the ground, so a second label was pure
+redundant clutter - the beam alone is now the entire highlight.
+
+Two real bugs found in review/live testing after restoring it:
+
+1. **Beamed manual inventory drops, not just real loot.** The original
+   (and initially-restored) `onItemSpawned` beams *any* ground item whose
+   id is on a tile's watch list, with no regard for where it came from -
+   deliberately dropping your own copy from your inventory fires the exact
+   same `ItemSpawned` event as a genuine kill. Fixed by having `handleLoot()`
+   (fed by both `NpcLootReceived` and `LootReceived` - i.e. anything RuneLite
+   itself considers a real reward, not a bought/traded/withdrawn item) mark
+   each matching item id in `recentlyLootedItemTicks` for a couple of game
+   ticks; `onItemSpawned` only beams an item if it's vouched for there.
+2. **That fix then broke the common case entirely** (reported live: a
+   goblin's hammer submitted fine but never got a beam). RuneLite does not
+   guarantee `ItemSpawned` fires *after* `NpcLootReceived`/`LootReceived` for
+   the same drop, only that they land close together - so the ground item
+   often spawns, gets checked against a not-yet-populated
+   `recentlyLootedItemTicks`, and is silently (and permanently) discarded.
+   Fixed by making the reconciliation two-way: an unconfirmed spawn now
+   waits briefly in `pendingUnconfirmedSpawns` instead of being discarded,
+   and `handleLoot()` reaches back into that map to beam it retroactively
+   the moment its confirmation actually lands - whichever event fires
+   first, the other one completes the beam.
+
+Two more, smaller gaps closed the same way, both about the "Highlight bingo
+drops" toggle not actually behaving like a toggle:
+
+3. Turning it **off** only ever stopped *new* beams from being created -
+   nothing removed beams that already existed, so the only way to clear one
+   was to pick the item up and drop it again. `onConfigChanged` now removes
+   every currently-tracked beam immediately when this flips to false.
+4. Turning it back **on** had the opposite gap: the beam system is purely
+   reactive to a fresh `ItemSpawned`, so a drop that landed while the
+   toggle was off just sat there unbeamed until some unrelated *later* drop
+   happened to fire a new spawn event. `rescanGroundItemsForBeams()` now
+   runs when the toggle flips to true, walking `Scene#getTiles()` /
+   `Tile#getGroundItems()` for the current plane and beaming anything
+   already on the ground that qualifies and isn't already tracked.
+
+**Capture delay** (`captureAndSubmit`'s `CAPTURE_DELAY_MILLIS`, the gap
+between a loot event and actually requesting a screenshot frame) raised
+250ms -> 600ms (one full game tick). 250ms was already ample margin for the
+original problem it fixed (a screenshot missing the codeword overlay from a
+frame grabbed before a render-and-composite pass had finished), but too
+short to reliably show more than the drop emote's wind-up frames - a tick
+is how long the game itself takes to advance an animation to a clearly
+readable pose, independent of render rate.
+
 ## Related: the `osrsclan` site repo
 
 This session's rework touched both repos together - the plugin side removed

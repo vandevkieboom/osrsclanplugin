@@ -121,15 +121,40 @@ public interface BingoConfig extends Config
 	}
 
 	@ConfigItem(
-		keyName = "playDropEmote",
-		name = "Crab dance on bingo drop",
-		description = "Perform a silly crab dance when you receive a bingo drop.",
+		keyName = "dropEmote",
+		name = "Emote on bingo drop",
+		description = "Play this emote when you receive a bingo drop. Set to Off for no emote.",
 		section = bingoSection,
 		position = 9
 	)
-	default boolean playDropEmote()
+	default DropEmote dropEmote()
+	{
+		return DropEmote.PARTY;
+	}
+
+	@ConfigItem(
+		keyName = "highlightGroundItems",
+		name = "Highlight bingo drops",
+		description = "Show a loot beam over ground items that still satisfy one of your team's tiles, labeled with the tile's name.",
+		section = bingoSection,
+		position = 10
+	)
+	default boolean highlightGroundItems()
 	{
 		return true;
+	}
+
+	@Alpha
+	@ConfigItem(
+		keyName = "groundItemHighlightColor",
+		name = "Highlight color",
+		description = "Configure the color of loot beams for bingo drops.",
+		section = bingoSection,
+		position = 11
+	)
+	default Color groundItemHighlightColor()
+	{
+		return new Color(255, 215, 0, 180);
 	}
 
 	@ConfigItem(

@@ -21,6 +21,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.Iterator;
 import javax.imageio.IIOImage;
 import javax.imageio.ImageIO;
@@ -35,9 +36,15 @@ import net.runelite.api.Client;
 import net.runelite.api.GameState;
 import net.runelite.api.MessageNode;
 import net.runelite.api.Player;
+import net.runelite.api.Tile;
+import net.runelite.api.TileItem;
+import net.runelite.api.WorldView;
+import net.runelite.api.coords.WorldPoint;
 import net.runelite.api.events.ChatMessage;
 import net.runelite.api.events.GameStateChanged;
-import net.runelite.api.gameval.AnimationID;
+import net.runelite.api.events.GameTick;
+import net.runelite.api.events.ItemDespawned;
+import net.runelite.api.events.ItemSpawned;
 import net.runelite.client.callback.ClientThread;
 import net.runelite.client.chat.ChatCommandManager;
 import net.runelite.client.config.ConfigManager;
@@ -170,6 +177,61 @@ public class BingoPlugin extends Plugin
 	 * event, so it's a concurrent map rather than a plain one.
 	 */
 	private final Map<Integer, List<BoardResponse.Tile>> tilesByItemId = new ConcurrentHashMap<>();
+
+	/** Ground items currently visible whose id satisfies an outstanding tile. */
+	private final Map<TileItem, TrackedGroundItem> trackedGroundItems = new ConcurrentHashMap<>();
+
+	/**
+	 * Item ids handleLoot() just confirmed came from a real loot event - an
+	 * NPC kill, a chest, a casket, anything RuneLite's own NpcLootReceived/
+	 * LootReceived fired for - each holding a countdown of how many more game
+	 * ticks it still counts for. onItemSpawned checks this before beaming an
+	 * item: the ground spawn from an actual drop lands on the same tick as the
+	 * loot event in practice, but manually dropping the exact same item from
+	 * your own inventory fires the identical ItemSpawned event with nothing
+	 * here to match it against, so it's correctly left unbeamed. A couple of
+	 * ticks of grace rather than same-tick-only, since RuneLite doesn't
+	 * guarantee event ordering within a tick.
+	 */
+	private final Map<Integer, Integer> recentlyLootedItemTicks = new ConcurrentHashMap<>();
+	private static final int LOOT_GRACE_TICKS = 2;
+
+	/**
+	 * A ground item spawn matching a tile's watch list, seen before its own
+	 * loot event confirmation reached recentlyLootedItemTicks. Confirmed live
+	 * (a goblin's hammer submitted fine but never got a beam): RuneLite does
+	 * not guarantee ItemSpawned fires after NpcLootReceived/LootReceived for
+	 * the same drop, only that they land close together, so "not confirmed
+	 * yet" at spawn time is not the same as "never will be" - this holds the
+	 * spawn briefly instead of discarding it, and handleLoot() reaches back
+	 * into this map to beam it retroactively the moment confirmation arrives.
+	 */
+	private final Map<TileItem, PendingSpawn> pendingUnconfirmedSpawns = new ConcurrentHashMap<>();
+
+	private static class PendingSpawn
+	{
+		final ItemSpawned event;
+		final int ticksRemaining;
+
+		PendingSpawn(ItemSpawned event, int ticksRemaining)
+		{
+			this.event = event;
+			this.ticksRemaining = ticksRemaining;
+		}
+	}
+
+	/** A tracked ground item's real 3D loot beam - the beam is the whole
+	 * highlight now, RuneLite's own Ground Items plugin already labels the
+	 * item itself, so this doesn't also draw a tile-name overlay on top. */
+	static class TrackedGroundItem
+	{
+		final BingoLootbeam beam;
+
+		TrackedGroundItem(BingoLootbeam beam)
+		{
+			this.beam = beam;
+		}
+	}
 
 	/**
 	 * Drop proofs that failed to send over the network, waiting to retry.
@@ -327,6 +389,13 @@ public class BingoPlugin extends Plugin
 		clientToolbar.removeNavigation(bingoNavButton);
 		bingoPanel.dispose();
 		tilesByItemId.clear();
+		for (TrackedGroundItem tracked : trackedGroundItems.values())
+		{
+			tracked.beam.remove();
+		}
+		trackedGroundItems.clear();
+		recentlyLootedItemTicks.clear();
+		pendingUnconfirmedSpawns.clear();
 		recentAttempts.clear();
 		retryQueue.clear();
 		checkedRuneProfileSync = false;
@@ -416,6 +485,37 @@ public class BingoPlugin extends Plugin
 			else
 			{
 				unregisterCommands();
+			}
+		}
+		else if ("highlightGroundItems".equals(event.getKey()))
+		{
+			if (!config.highlightGroundItems())
+			{
+				// onItemSpawned already refuses to create a *new* beam once
+				// this is off - but that leaves whatever beams already
+				// existed the moment the toggle flipped untouched, since
+				// nothing else ever removed them except the ground item
+				// itself despawning. Without this, the only way to clear one
+				// was to pick the item up and drop it again.
+				for (TrackedGroundItem tracked : trackedGroundItems.values())
+				{
+					tracked.beam.remove();
+				}
+				trackedGroundItems.clear();
+				// Also drop anything still waiting on loot confirmation -
+				// without this, a spawn seen a tick before the toggle flipped
+				// off could still get beamed right after, via
+				// confirmPendingSpawns.
+				pendingUnconfirmedSpawns.clear();
+			}
+			else
+			{
+				// Symmetric case: something may have dropped and be sitting
+				// on the ground right now, untouched, from while this was
+				// off - beaming is otherwise purely reactive to a fresh
+				// spawn event, so without this it would go unbeamed until
+				// some unrelated later drop happened to trigger one.
+				rescanGroundItemsForBeams();
 			}
 		}
 	}
@@ -1027,6 +1127,148 @@ public class BingoPlugin extends Plugin
 	}
 
 	/**
+	 * Beams and labels any ground item that still counts toward one of this
+	 * player's outstanding tiles - purely visual, makes the specific drop a
+	 * proof screenshot needs to show easy to pick out on a cluttered floor,
+	 * same reason a tile picker exists for item_requirements submissions.
+	 * Doesn't affect detection or auto-submission at all, that's driven by
+	 * the loot event in handleLoot(), not by anything ground-item-related.
+	 */
+	@Subscribe
+	public void onItemSpawned(ItemSpawned event)
+	{
+		if (!config.highlightGroundItems())
+		{
+			return;
+		}
+		List<BoardResponse.Tile> candidates = tilesByItemId.get(event.getItem().getId());
+		if (candidates == null || candidates.isEmpty())
+		{
+			return;
+		}
+		if (!recentlyLootedItemTicks.containsKey(event.getItem().getId()))
+		{
+			// Not confirmed as a real drop yet - handleLoot() for this exact
+			// item may simply not have run yet rather than never running at
+			// all (see pendingUnconfirmedSpawns). Hold it briefly instead of
+			// assuming a player manually dropped it.
+			pendingUnconfirmedSpawns.put(event.getItem(), new PendingSpawn(event, LOOT_GRACE_TICKS));
+			return;
+		}
+		beamItem(event.getItem(), event.getTile().getWorldLocation());
+	}
+
+	private void beamItem(TileItem item, WorldPoint location)
+	{
+		BingoLootbeam beam = new BingoLootbeam(
+			client, clientThread, location,
+			config.groundItemHighlightColor(), BingoLootbeam.Style.MODERN);
+		trackedGroundItems.put(item, new TrackedGroundItem(beam));
+	}
+
+	/**
+	 * The other half of the onItemSpawned/handleLoot race: a ground item that
+	 * spawned before its own loot event reached here waits in
+	 * pendingUnconfirmedSpawns rather than going unbeamed forever - this is
+	 * what reaches back and beams it the moment confirmation actually arrives.
+	 */
+	private void confirmPendingSpawns(int itemId)
+	{
+		if (!config.highlightGroundItems())
+		{
+			return;
+		}
+		pendingUnconfirmedSpawns.entrySet().removeIf(entry -> {
+			if (entry.getKey().getId() != itemId)
+			{
+				return false;
+			}
+			ItemSpawned event = entry.getValue().event;
+			beamItem(event.getItem(), event.getTile().getWorldLocation());
+			return true;
+		});
+	}
+
+	/**
+	 * Beams anything already sitting on the ground the moment "Highlight
+	 * bingo drops" flips back on - the beam system is otherwise purely
+	 * reactive to ItemSpawned, a genuinely new spawn event, so a drop that
+	 * landed while the toggle was off would otherwise sit there unbeamed
+	 * until some entirely separate later drop happened to trigger one.
+	 */
+	private void rescanGroundItemsForBeams()
+	{
+		if (tilesByItemId.isEmpty())
+		{
+			return;
+		}
+		clientThread.invoke(() -> {
+			WorldView worldView = client.getTopLevelWorldView();
+			if (worldView == null)
+			{
+				return;
+			}
+			Tile[][] planeTiles = worldView.getScene().getTiles()[worldView.getPlane()];
+			for (Tile[] column : planeTiles)
+			{
+				for (Tile tile : column)
+				{
+					if (tile == null || tile.getGroundItems() == null)
+					{
+						continue;
+					}
+					for (TileItem item : tile.getGroundItems())
+					{
+						if (trackedGroundItems.containsKey(item) || pendingUnconfirmedSpawns.containsKey(item))
+						{
+							continue;
+						}
+						List<BoardResponse.Tile> candidates = tilesByItemId.get(item.getId());
+						if (candidates != null && !candidates.isEmpty())
+						{
+							beamItem(item, tile.getWorldLocation());
+						}
+					}
+				}
+			}
+		});
+	}
+
+	@Subscribe
+	public void onItemDespawned(ItemDespawned event)
+	{
+		pendingUnconfirmedSpawns.remove(event.getItem());
+		TrackedGroundItem tracked = trackedGroundItems.remove(event.getItem());
+		if (tracked != null)
+		{
+			tracked.beam.remove();
+		}
+	}
+
+	/**
+	 * Counts down recentlyLootedItemTicks and pendingUnconfirmedSpawns,
+	 * dropping either once its grace window passes. A pending spawn that
+	 * expires unconfirmed is left unbeamed for good - its window to be
+	 * vouched for by a loot event has passed, same as if it were never
+	 * seen at all.
+	 */
+	@Subscribe
+	public void onGameTick(GameTick event)
+	{
+		if (!recentlyLootedItemTicks.isEmpty())
+		{
+			recentlyLootedItemTicks.replaceAll((itemId, ticks) -> ticks - 1);
+			recentlyLootedItemTicks.values().removeIf(ticks -> ticks <= 0);
+		}
+		if (!pendingUnconfirmedSpawns.isEmpty())
+		{
+			pendingUnconfirmedSpawns.replaceAll((item, pending) ->
+				new PendingSpawn(pending.event, pending.ticksRemaining - 1));
+			pendingUnconfirmedSpawns.values().removeIf(pending -> pending.ticksRemaining <= 0);
+		}
+	}
+
+	/**
 	 * Covers loot that doesn't come straight off an NPC corpse - raid chests,
 	 * barrows chests, clue caskets and so on.
 	 *
@@ -1084,6 +1326,8 @@ public class BingoPlugin extends Plugin
 			{
 				continue;
 			}
+			recentlyLootedItemTicks.put(item.getId(), LOOT_GRACE_TICKS);
+			confirmPendingSpawns(item.getId());
 
 			for (BoardResponse.Tile tile : candidates)
 			{
@@ -1125,17 +1369,46 @@ public class BingoPlugin extends Plugin
 		}
 	}
 
+	/**
+	 * Delay between a loot event firing and actually requesting a frame -
+	 * see the long comment inside captureAndSubmit for why this exists.
+	 * Raised from 250ms to a full game tick (2026-09-16): 250ms was already
+	 * several render passes of margin for the overlay-composite race that
+	 * value was chosen for, but too soon to catch the drop emote looking
+	 * like anything more than its wind-up frames - a tick is how long the
+	 * game itself takes to advance an animation to a clearly readable pose,
+	 * so waiting any less can't reliably show one regardless of render rate.
+	 */
+	private static final long CAPTURE_DELAY_MILLIS = 600L;
+
 	private void captureAndSubmit(List<PendingCapture> captures)
 	{
-		// Whatever's already on screen (including the codeword overlay, if the player has it on)
-		// just gets picked up as part of this frame like any other overlay - see
-		// BingoCodewordOverlay's class doc for why there's no separate capture-only overlay anymore.
-		drawManager.requestNextFrameListener(image -> {
+		// Was: drawManager.requestNextFrameListener(...) called directly from
+		// here, i.e. from inside the loot-event handler itself. That asks for
+		// literally the very next frame, at the exact instant a game tick is
+		// still being processed - there is no guarantee a full render-and-
+		// composite pass, overlays included, has actually completed for that
+		// frame yet. Confirmed live during the September event: a proof
+		// screenshot captured this way was missing the codeword overlay
+		// entirely, even though the same overlay was clearly rendering fine
+		// moments later in an unrelated, manually-taken screenshot of the
+		// same drop - ruling out a config/toggle problem and pointing
+		// squarely at a race on which frame gets grabbed.
+		//
+		// BingoCodewordOverlay's render() has no game-state dependency at
+		// all - if the toggle's on, it draws the same thing every single
+		// frame - so there's no reason it would be flaky except a timing
+		// issue with which frame this code asks for. A short scheduled delay
+		// before asking removes the ambiguity: by CAPTURE_DELAY_MILLIS after
+		// the event, RuneLite has unquestionably completed at least one full
+		// render pass, overlays composited in, so there is no longer a "did
+		// this frame include the overlay" race to lose.
+		executor.schedule(() -> drawManager.requestNextFrameListener(image -> {
 			// Copy the frame before leaving the render callback: the Image the
 			// client hands over is not ours to keep.
 			BufferedImage frame = ImageUtil.bufferedImageFromImage(image);
 			executor.execute(() -> encodeAndUploadAll(captures, frame));
-		});
+		}), CAPTURE_DELAY_MILLIS, TimeUnit.MILLISECONDS);
 	}
 
 	/**
@@ -1382,20 +1655,32 @@ public class BingoPlugin extends Plugin
 	}
 
 	/**
-	 * Plays the Crab dance emote - purely a local rendering override, not a real
-	 * triggered emote. {@code Actor.setAnimation} is the same mechanism the
-	 * game engine itself uses to play idle/walk animations on any actor.
-	 * It's never sent to the server, so nobody else sees it, and it doesn't
-	 * block or delay any real action: the next real animation update
-	 * (walking, attacking, anything) simply overwrites it, same as it would
-	 * overwrite a real emote. Called from handleLoot() at the moment a
-	 * matching drop is detected, not from the upload's success callback -
-	 * it's cosmetic, so it shouldn't wait out a screenshot-encode + network
-	 * round trip.
+	 * Plays whichever emote is configured (see {@link DropEmote}) - purely a
+	 * local rendering override, not a real triggered emote. {@code
+	 * Actor.setAnimation} is the same mechanism the game engine itself uses
+	 * to play idle/walk animations on any actor. It's never sent to the
+	 * server, so nobody else sees it, and it doesn't block or delay any real
+	 * action: the next real animation update (walking, attacking, anything)
+	 * simply overwrites it, same as it would overwrite a real emote. Called
+	 * from handleLoot() at the moment a matching drop is detected, not from
+	 * the upload's success callback - it's cosmetic, so it shouldn't wait out
+	 * a screenshot-encode + network round trip.
 	 */
+	/**
+	 * Arbitrary key this plugin owns in the local player's spotanim table (see
+	 * Actor#createSpotAnim) - not a real game id, just our own slot so a
+	 * second drop emote replaces the first rather than stacking. Deliberately
+	 * an unusual value rather than 0/1: the same table is where the game's
+	 * own effects (poison, vengeance, and so on) keep theirs, under keys we
+	 * have no visibility into, and a small/common key would risk clobbering
+	 * one of those instead of just our own previous spotanim.
+	 */
+	private static final int DROP_EMOTE_SPOTANIM_KEY = 0x42696E67;
+
 	private void playDropEmote()
 	{
-		if (!config.playDropEmote())
+		DropEmote emote = config.dropEmote();
+		if (emote == DropEmote.NONE)
 		{
 			return;
 		}
@@ -1403,7 +1688,11 @@ public class BingoPlugin extends Plugin
 			Player local = client.getLocalPlayer();
 			if (local != null)
 			{
-				local.setAnimation(AnimationID.HUMAN_EMOTE_CRABDANCE);
+				local.setAnimation(emote.getAnimationId());
+				if (emote.getSpotAnimId() != -1)
+				{
+					local.createSpotAnim(DROP_EMOTE_SPOTANIM_KEY, emote.getSpotAnimId(), 0, 0);
+				}
 			}
 		});
 	}
