@@ -93,8 +93,14 @@ public class BingoApiClient
 	 *
 	 * <p>It therefore does not say which team is yours - {@link #fetchMyTeam}
 	 * answers that separately, and rarely. See BingoPlugin#myTeamId.
+	 *
+	 * @param fresh   skip every cache - only right after this player's own
+	 *                submission
+	 * @param version the poll's {@code boardVersion}, or null if unknown. A
+	 *                versioned board is cached by the site until the board next
+	 *                changes; without one the site falls back to a short window.
 	 */
-	public void fetchBoard(boolean fresh, Consumer<BoardResponse> onSuccess, Consumer<String> onError)
+	public void fetchBoard(boolean fresh, String version, Consumer<BoardResponse> onSuccess, Consumer<String> onError)
 	{
 		HttpUrl base = HttpUrl.parse(BASE_URL + "/api/board");
 		if (base == null)
@@ -118,6 +124,10 @@ public class BingoApiClient
 			// unique query string gets an uncached answer for the handful of
 			// refreshes that follow a real action.
 			builder.addQueryParameter("fresh", Long.toString(System.currentTimeMillis()));
+		}
+		else if (version != null && !version.isEmpty())
+		{
+			builder.addQueryParameter("v", version);
 		}
 		Request.Builder request = new Request.Builder().url(builder.build()).get();
 
@@ -312,6 +322,15 @@ public class BingoApiClient
 		 * is the server's business and may change.
 		 */
 		public String boardChangedAt;
+
+		/**
+		 * Opaque name for one exact state of the board, xp/kc totals included.
+		 * Passed back as the board fetch's {@code v} parameter, which the site
+		 * caches until the board next changes - so a change costs the site one
+		 * board render, not one per plugin. Null from sites older than
+		 * 2026-09-23 and during an outage; fall back to boardChangedAt then.
+		 */
+		public String boardVersion;
 
 		/**
 		 * True when the site answered from a cached copy because its database

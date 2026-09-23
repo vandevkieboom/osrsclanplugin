@@ -9,6 +9,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -351,7 +352,7 @@ public class BingoPlugin extends Plugin
 		// Fills the sidebar panel straight away rather than leaving it empty
 		// until the first tick. Everything after this goes through poll().
 		refreshMyTeam();
-		forceRefreshBoard();
+		refreshBoardNow();
 	}
 
 	/**
@@ -401,6 +402,8 @@ public class BingoPlugin extends Plugin
 		checkedRuneProfileSync = false;
 		bingoActive = true;
 		lastBoardStamp = null;
+		lastBoardVersion = null;
+		lastPolledVersion = null;
 		nextPollAllowedAt = 0L;
 		lastPollAt = 0L;
 		consecutivePollFailures = 0;
@@ -470,7 +473,7 @@ public class BingoPlugin extends Plugin
 			// A new key can mean a different member, and so a different
 			// team - re-resolve both rather than wait for a tick.
 			refreshMyTeam();
-			forceRefreshBoard();
+			refreshBoardNow();
 		}
 		else if ("showSidebar".equals(event.getKey()))
 		{
@@ -651,10 +654,10 @@ public class BingoPlugin extends Plugin
 		{
 			// Deliberately not a cache-busting fetch: nothing has *changed*,
 			// this reader simply doesn't have a copy yet, so the shared cached
-			// one is exactly right. Clearing the marker lets the next poll
-			// re-sync it.
-			lastBoardStamp = null;
-			refreshBoard(null);
+			// one is exactly right, and asking for the last polled version
+			// gets the copy the site keeps until the board next changes.
+			lastBoardVersion = null;
+			refreshBoard(lastPolledVersion);
 		}
 	}
 
@@ -668,6 +671,19 @@ public class BingoPlugin extends Plugin
 	private static final long POLL_INTERVAL_DEFAULT_MILLIS = 60_000L;
 	private static final long POLL_INTERVAL_MIN_MILLIS = 60_000L;
 	private static final long POLL_INTERVAL_MAX_MILLIS = 15 * 60_000L;
+
+	/**
+	 * The slowest the poll gets while the sidebar panel is closed, whatever the
+	 * site asks for. Every poll is a billed Edge Request on the site's hosting
+	 * plan whether or not it is a cache hit, and with the panel closed nothing
+	 * the poll brings is on screen: auto-submission fires off the loot event,
+	 * not the poll, and the item watch list only changes when an admin edits
+	 * tiles. Opening the panel fetches a board within seconds (see
+	 * checkPanelOpened) and puts the poll back on the site's cadence. Measured
+	 * on 2026-09-23: the once-a-minute poll of every online participant was
+	 * essentially the whole Edge Request meter, over the free plan's limit.
+	 */
+	private static final long POLL_INTERVAL_PANEL_CLOSED_MILLIS = 3 * 60_000L;
 
 	private volatile long pollIntervalMillis = POLL_INTERVAL_DEFAULT_MILLIS;
 
@@ -696,6 +712,15 @@ public class BingoPlugin extends Plugin
 	 * BingoApiClient.PollResponse#boardChangedAt.
 	 */
 	private volatile String lastBoardStamp;
+
+	/**
+	 * The {@code boardVersion} the held board was fetched as, or null when it
+	 * was fetched fresh or without one. See BingoApiClient.PollResponse#boardVersion.
+	 */
+	private volatile String lastBoardVersion;
+
+	/** The {@code boardVersion} the most recent poll reported. */
+	private volatile String lastPolledVersion;
 
 	/** When the board was last successfully fetched - see shouldRefreshBoard. */
 	private volatile long lastBoardFetchAt;
@@ -763,11 +788,14 @@ public class BingoPlugin extends Plugin
 		{
 			return;
 		}
+		long interval = isPanelVisible()
+			? pollIntervalMillis
+			: Math.max(pollIntervalMillis, POLL_INTERVAL_PANEL_CLOSED_MILLIS);
 		// A second of slack: the scheduler doesn't fire on exact 60s
 		// boundaries, and without this a 60s cadence checked against a 60s
 		// interval would skip every other tick and silently run at two
 		// minutes.
-		if (now - lastPollAt < pollIntervalMillis - 1_000L)
+		if (now - lastPollAt < interval - 1_000L)
 		{
 			return;
 		}
@@ -861,9 +889,10 @@ public class BingoPlugin extends Plugin
 			// Someone added to or moved off a team mid-event needs to restart
 			// their client to pick it up - a real, known tradeoff, not an
 			// oversight.
-			if (shouldRefreshBoard(result.boardChangedAt))
+			lastPolledVersion = result.boardVersion;
+			if (shouldRefreshBoard(result))
 			{
-				refreshBoard(result.boardChangedAt);
+				refreshBoard(result.boardVersion);
 			}
 			// After any board refresh above, so a fetched board isn't
 			// immediately overwritten with older numbers.
@@ -885,9 +914,26 @@ public class BingoPlugin extends Plugin
 	 * not off a poll, and the watch list it uses only changes when tiles are
 	 * edited. Opening the panel gets a fresh board on the next tick.
 	 */
-	private boolean shouldRefreshBoard(String stamp)
+	private boolean shouldRefreshBoard(BingoApiClient.PollResponse poll)
 	{
-		if (lastBoardStamp != null && stamp != null && stamp.equals(lastBoardStamp))
+		String stamp = poll.boardChangedAt;
+		if (poll.boardVersion != null)
+		{
+			if (poll.boardVersion.equals(lastBoardVersion))
+			{
+				return false;
+			}
+			// The site caches the poll until the board changes, so straight
+			// after this player's own fresh fetch it can briefly still describe
+			// the state from before their submission. An older stamp than the
+			// board held is that lag, not a change - following it would put the
+			// pre-submission board back.
+			if (isOlderStamp(stamp, lastBoardStamp))
+			{
+				return false;
+			}
+		}
+		else if (lastBoardStamp != null && stamp != null && stamp.equals(lastBoardStamp))
 		{
 			return false;
 		}
@@ -909,6 +955,27 @@ public class BingoPlugin extends Plugin
 		}
 		return lastBoardStamp == null
 			|| System.currentTimeMillis() - lastBoardFetchAt >= BACKGROUND_BOARD_REFRESH_MILLIS;
+	}
+
+	/**
+	 * Whether change stamp {@code a} is strictly older than {@code b}. Stamps
+	 * only ever move forward on the site, so an older one is a lagging cache.
+	 * Unknown or unparseable stamps are never "older".
+	 */
+	static boolean isOlderStamp(String a, String b)
+	{
+		if (a == null || b == null)
+		{
+			return false;
+		}
+		try
+		{
+			return Instant.parse(a).isBefore(Instant.parse(b));
+		}
+		catch (DateTimeParseException e)
+		{
+			return false;
+		}
 	}
 
 	/**
@@ -960,7 +1027,7 @@ public class BingoPlugin extends Plugin
 					: !previous.equals(result.teamId);
 				if (changed)
 				{
-					forceRefreshBoard();
+					refreshBoardNow();
 					// Joining a team mid-event also changes which cadence
 					// applies, and that was decided on the poll this reply came
 					// from - before the answer existed. Clearing the last-poll
@@ -1031,38 +1098,48 @@ public class BingoPlugin extends Plugin
 	 * when the board has actually changed. {@link #forceRefreshBoard()} is
 	 * for the handful of moments where waiting for that is wrong.
 	 *
-	 * @param stamp the board marker this fetch corresponds to, recorded on
-	 *              success so later polls can tell whether anything has moved
-	 *              since. Null means "unknown", which makes the next poll
-	 *              fetch again rather than risk holding a stale board.
+	 * @param version the poll's boardVersion, or null if unknown. A versioned
+	 *                board is cached by the site until the board next changes,
+	 *                so a change costs the site one render rather than one per
+	 *                plugin; it is also recorded, so later polls can tell
+	 *                whether anything has moved since.
 	 */
-	private void refreshBoard(String stamp)
+	private void refreshBoard(String version)
 	{
-		refreshBoard(stamp, false);
+		refreshBoard(version, false);
 	}
 
-	private void refreshBoard(String stamp, boolean fresh)
+	private void refreshBoard(String version, boolean fresh)
 	{
 		if (config.apiKey().trim().isEmpty())
 		{
 			tilesByItemId.clear();
 			recentAttempts.clear();
 			lastBoardStamp = null;
+			lastBoardVersion = null;
 			SwingUtilities.invokeLater(bingoPanel::showNoApiKey);
 			return;
 		}
 
 		api.fetchBoard(
 			fresh,
+			fresh ? null : version,
 			board -> {
+				// Never replace the held board with an older one: straight after
+				// this player's own fresh fetch, a cached copy can still predate
+				// their submission.
+				if (isOlderStamp(board.boardChangedAt, lastBoardStamp))
+				{
+					return;
+				}
 				// The stamp the board actually came back with, not the one we
-				// asked on the strength of: a cached copy can predate the
-				// change that prompted this fetch, and recording the newer
-				// stamp for it would leave the panel stuck a change behind
-				// with nothing left to trigger a correction. Recording what
-				// arrived means it simply doesn't match the next poll either,
-				// and gets re-fetched.
-				lastBoardStamp = board.boardChangedAt != null ? board.boardChangedAt : stamp;
+				// asked on the strength of: an unversioned cached copy can
+				// predate the change that prompted this fetch, and recording a
+				// newer stamp for it would leave the panel stuck a change
+				// behind. A versioned one cannot - the site renders it from a
+				// database already at that version or later.
+				lastBoardStamp = board.boardChangedAt;
+				lastBoardVersion = fresh ? null : version;
 				lastBoardFetchAt = System.currentTimeMillis();
 				// Held so a poll can refresh xp/kc numbers on it without
 				// re-fetching the whole thing - see applyGoalProgress.
@@ -1095,28 +1172,36 @@ public class BingoPlugin extends Plugin
 				log.debug("Bingo board refreshed: watching {} item ids", nextItemLookup.size());
 			},
 			error -> {
-				// Leave the marker unknown so the next poll tries again
+				// Leave the version unknown so the next poll tries again
 				// rather than concluding the board is already up to date.
-				lastBoardStamp = null;
+				lastBoardVersion = null;
 				log.debug("Bingo board refresh failed: {}", error);
 			});
 	}
 
 	/**
-	 * Fetches the board right now, whatever the change marker says.
-	 *
-	 * <p>For the few moments where the marker can't answer the question:
-	 * plugin startup and an API key change (no board held at all yet), and
-	 * straight after this player's own submission (they should see their own
-	 * drop land immediately, not up to a minute later). Clearing the marker
-	 * means the following poll re-syncs it.
+	 * Fetches a board right now, for moments where there isn't one held yet or
+	 * it may belong to someone else: plugin startup, an API key change, and
+	 * learning which team this key is on. Nothing has *changed* in any of
+	 * those, so the shared cached copy is exactly right - these used to ask
+	 * for an uncached render, which made every client restart during an event
+	 * a full board render from the database.
+	 */
+	private void refreshBoardNow()
+	{
+		lastBoardStamp = null;
+		lastBoardVersion = null;
+		refreshBoard(lastPolledVersion);
+	}
+
+	/**
+	 * Fetches the board uncached, straight after this player's own submission:
+	 * they should see their own drop land immediately, not after the site's
+	 * cached copy catches up.
 	 */
 	private void forceRefreshBoard()
 	{
-		lastBoardStamp = null;
-		// fresh: these are all cases where the caller knows something changed
-		// that a cached copy may predate - most importantly this player's own
-		// submission, which they should see land immediately.
+		lastBoardVersion = null;
 		refreshBoard(null, true);
 	}
 
@@ -1827,11 +1912,11 @@ public class BingoPlugin extends Plugin
 				// Shown whenever bingo is active - a real SOTW/BOTW running at
 				// the same time must not suppress this, any more than the
 				// bingo's own xp/kc tracking competition should (see
-				// isRealCompetition server-side). Not `fresh`: this is the
-				// same shared, cached board every online plugin's regular
-				// poll already hits, so reusing that cache costs nothing
-				// beyond the one request this command already makes.
-				api.fetchBoard(false,
+				// isRealCompetition server-side). Not `fresh`, and by the last
+				// polled version when there is one: the same shared copy every
+				// plugin's own board fetch uses, which the site keeps until the
+				// board next changes.
+				api.fetchBoard(false, lastPolledVersion,
 					board -> {
 						String standings = formatBingoStandings(board);
 						// No real event running means there is nothing for

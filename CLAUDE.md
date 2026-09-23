@@ -897,6 +897,33 @@ short to reliably show more than the drop emote's wind-up frames - a tick
 is how long the game itself takes to advance an animation to a clearly
 readable pose, independent of render rate.
 
+## 2026-09-23: board by version, slower poll with the panel closed
+
+The site's half of this is in `osrsclan/CLAUDE.md` ("The poll and the board
+are cached until something changes"): the poll is now CDN-cached until a
+write purges it, and carries `boardVersion`. What changed here:
+
+- **Board by version.** `BingoApiClient#fetchBoard` sends `v=<boardVersion>`
+  from the last poll; the site caches that board until it next changes, so a
+  change costs one render instead of one per plugin. `shouldRefreshBoard`
+  compares versions (falling back to `boardChangedAt` against an older site).
+- **Never step backwards.** Right after this player's own fresh fetch the
+  cached poll can briefly still describe the pre-submission state. Stamps
+  only move forward, so `isOlderStamp` makes both the poll decision and the
+  board callback ignore anything older than the board held.
+- **`fresh` only after an own submission** (`forceRefreshBoard`). Startup,
+  an API key change and learning your team now use `refreshBoardNow()`, the
+  shared cached copy: every client restart during an event used to be a full
+  uncached board render from the site's database.
+- **Poll every 3 minutes while the panel is closed**
+  (`POLL_INTERVAL_PANEL_CLOSED_MILLIS`), the site's cadence while it is open.
+  Every poll is a billed Edge Request even on a cache hit, and the
+  once-a-minute poll of every online participant was essentially that whole
+  meter, over the free plan. Nothing the poll brings is on screen with the
+  panel closed: auto-submission fires off the loot event, and the item watch
+  list only changes on tile edits. Opening the panel fetches a board within
+  5 seconds (`checkPanelOpened`).
+
 ## Related: the `osrsclan` site repo
 
 This session's rework touched both repos together - the plugin side removed
