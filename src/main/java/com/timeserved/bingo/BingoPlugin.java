@@ -65,6 +65,7 @@ import net.runelite.client.ui.overlay.OverlayManager;
 import net.runelite.client.util.ColorUtil;
 import net.runelite.client.util.ImageUtil;
 import net.runelite.client.util.Text;
+import net.runelite.http.api.loottracker.LootRecordType;
 
 @Slf4j
 @PluginDescriptor(
@@ -1208,7 +1209,7 @@ public class BingoPlugin extends Plugin
 	@Subscribe
 	public void onNpcLootReceived(NpcLootReceived event)
 	{
-		handleLoot(event.getItems());
+		handleLoot(event.getItems(), event.getNpc().getName());
 	}
 
 	/**
@@ -1309,7 +1310,10 @@ public class BingoPlugin extends Plugin
 							continue;
 						}
 						List<BoardResponse.Tile> candidates = tilesByItemId.get(item.getId());
-						if (candidates != null && !candidates.isEmpty())
+						// Nothing here says what dropped it, so an item that
+						// only counts from certain bosses stays unbeamed.
+						if (candidates != null
+							&& candidates.stream().anyMatch(t -> !t.needsSourceCheck(item.getId())))
 						{
 							beamItem(item, tile.getWorldLocation());
 						}
@@ -1365,7 +1369,10 @@ public class BingoPlugin extends Plugin
 	@Subscribe
 	public void onLootReceived(LootReceived event)
 	{
-		handleLoot(event.getItems());
+		// A killed player's loot carries that player's name, which could be
+		// spelled like a boss.
+		boolean fromPlayer = event.getType() == LootRecordType.PLAYER;
+		handleLoot(event.getItems(), fromPlayer ? null : event.getName());
 	}
 
 	/** One tile that a single loot event should submit a proof for. */
@@ -1383,7 +1390,11 @@ public class BingoPlugin extends Plugin
 		}
 	}
 
-	private void handleLoot(Collection<ItemStack> items)
+	/**
+	 * @param sourceName what dropped it: an NPC's name, or RuneLite's own name
+	 *                   for a chest, raid or casket. Null when unknown.
+	 */
+	private void handleLoot(Collection<ItemStack> items, String sourceName)
 	{
 		if (items == null || tilesByItemId.isEmpty() || config.apiKey().trim().isEmpty())
 		{
@@ -1403,11 +1414,18 @@ public class BingoPlugin extends Plugin
 		// one frame, relying on it was never worth it when the frame is
 		// identical for all of them anyway. One capture, one encode, N
 		// submissions.
+		String source = sourceName == null
+			? null
+			: Text.removeTags(sourceName).replace('\u00a0', ' ').trim();
 		List<PendingCapture> captures = new ArrayList<>();
 		for (ItemStack item : items)
 		{
-			List<BoardResponse.Tile> candidates = tilesByItemId.get(item.getId());
-			if (candidates == null)
+			List<BoardResponse.Tile> candidates = new ArrayList<>(
+				tilesByItemId.getOrDefault(item.getId(), Collections.emptyList()));
+			// Before anything else, so a drop from the wrong boss gets no beam
+			// either, and doesn't use up the tile's dedupe window.
+			candidates.removeIf(tile -> !tile.countsFrom(item.getId(), source));
+			if (candidates.isEmpty())
 			{
 				continue;
 			}
@@ -1920,9 +1938,9 @@ public class BingoPlugin extends Plugin
 					board -> {
 						String standings = formatBingoStandings(board);
 						// No real event running means there is nothing for
-						// standings to be "in addition to" - the "no
-						// BOTW/SOTW" line would just be noise in front of the
-						// only thing actually worth saying.
+						// standings to be "in addition to" - the "no weekly
+						// event" line would just be noise in front of the only
+						// thing actually worth saying.
 						String combined = noRealEvent ? standings : eventPart + " | " + standings;
 						setChatReply(chatMessage, combined);
 					},
@@ -2088,7 +2106,7 @@ public class BingoPlugin extends Plugin
 			// is!" - now redundant. onEventCommand appends real standings
 			// whenever bingo is active, which already says so on its own far
 			// more usefully than this placeholder line ever did.
-			return "No BOTW/SOTW running right now.";
+			return "No SOTW/BOTW/ROTW running right now.";
 		}
 
 		boolean upcoming = "upcoming".equals(result.status);
@@ -2097,7 +2115,7 @@ public class BingoPlugin extends Plugin
 
 		for (BingoApiClient.EventCompetition comp : result.competitions)
 		{
-			String label = "xp".equals(comp.metricType) ? "SOTW" : "BOTW";
+			String label = eventLabel(comp);
 			String metric = humanizeMetric(comp.metric);
 
 			if (upcoming)
@@ -2127,6 +2145,17 @@ public class BingoPlugin extends Plugin
 		}
 
 		return String.join("  |  ", parts);
+	}
+
+	/** The site's own label for this event, or a guess from the metric when
+	 *  talking to a site version that doesn't send one yet. */
+	private static String eventLabel(BingoApiClient.EventCompetition comp)
+	{
+		if (comp.label != null && !comp.label.isEmpty())
+		{
+			return comp.label;
+		}
+		return "xp".equals(comp.metricType) ? "SOTW" : "BOTW";
 	}
 
 	/** Null when this player isn't in this specific competition - the caller

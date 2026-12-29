@@ -54,7 +54,7 @@ public interface BingoConfig extends Config
 	@ConfigItem(
 		keyName = "enableClanCommands",
 		name = "Clan chat commands",
-		description = "Turn off the !rank, !verify, !needed, and !live chat commands entirely.",
+		description = "Turn off the !rank, !verify, !needed, !live, and !event chat commands entirely.",
 		section = clanSection,
 		position = 6
 	)

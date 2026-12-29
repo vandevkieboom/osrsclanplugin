@@ -31,7 +31,7 @@ exposed, revoking it and generating a new one takes seconds.
 | `!verify [name]` | A stricter check: 6+ Crystal Armour Seeds and an Enhanced Crystal Weapon Seed, 800+ Corrupted Gauntlet KC, or a Twisted Bow. |
 | `!needed [name]` | What's missing for the next rank tier up. |
 | `!live` | Which clan members are currently streaming on Twitch. |
-| `!event [name]` | The current BOTW/SOTW's leaderboard, or that member's own progress in it. |
+| `!event [name]` | The current weekly event's (SOTW/BOTW/ROTW) leaderboard, or that member's own progress in it. |
 
 All of these can be turned off with the **"Clan chat commands"** toggle if
 you'd rather not have them.
@@ -64,7 +64,8 @@ notice; if it still hasn't shown up, try restarting the client.
 
 **My drop didn't submit.** Check that an event is actually active, drops
 made before an event officially starts aren't accepted on purpose, so
-nothing counts early. Also make sure your plugin key is still valid (see
+nothing counts early. Some tiles only count drops from certain bosses, so the
+same item from another monster isn't submitted. Also make sure your plugin key is still valid (see
 Setup above).
 
 **A command isn't replying.** Make sure "Clan chat commands" is enabled in
@@ -86,7 +87,7 @@ appears in-game.
 - **`!live`**: sends nothing about you at all, just asks which clan Twitch
   channels are currently live.
 - **`!event`**: sends nothing about you either, just asks for the current
-  BOTW/SOTW's public standings.
+  weekly event's public standings.
 
 Which item drops count toward which tiles is configured by clan admins on
 the site, not by you.

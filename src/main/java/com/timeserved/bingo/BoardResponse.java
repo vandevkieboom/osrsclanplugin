@@ -91,7 +91,23 @@ public class BoardResponse
 		public int pendingCount;
 		/** "approved" | "pending" | "rejected" | "none" - server-computed, mirrors the website's own status. */
 		public String status;
+		/** The items that count wherever they drop. See {@link #countsFrom}. */
 		public List<Integer> itemIds;
+
+		/**
+		 * Every item of this tile, in the site's own order. Only sent for a
+		 * tile that counts drops from certain bosses alone; those of its items
+		 * that also drop elsewhere are missing from {@code itemIds}, because
+		 * plugin versions that don't know {@code onlyFrom} read that one and
+		 * would submit them from anywhere.
+		 */
+		public List<Integer> allItemIds;
+
+		/** The items for which it matters what dropped them. */
+		public List<Integer> checkSourceIds;
+
+		/** What those have to come from, by the name RuneLite gives a loot event. */
+		public List<String> onlyFrom;
 
 		/**
 		 * "item" (the default) is the proof/review tile this plugin submits
@@ -114,7 +130,44 @@ public class BoardResponse
 
 		public List<Integer> getItemIds()
 		{
+			if (allItemIds != null)
+			{
+				return allItemIds;
+			}
 			return itemIds == null ? Collections.emptyList() : itemIds;
+		}
+
+		/** Whether this item only counts here when the right boss dropped it. */
+		public boolean needsSourceCheck(int itemId)
+		{
+			return checkSourceIds != null && checkSourceIds.contains(itemId);
+		}
+
+		/**
+		 * Whether this item counts for this tile, given what dropped it: a gold
+		 * ring for a Desert Treasure II tile counts from Vardorvis, not from a
+		 * Crawling Hand.
+		 *
+		 * @param source the loot event's name, or null when it has none
+		 */
+		public boolean countsFrom(int itemId, String source)
+		{
+			if (!needsSourceCheck(itemId))
+			{
+				return true;
+			}
+			if (source == null || onlyFrom == null)
+			{
+				return false;
+			}
+			for (String name : onlyFrom)
+			{
+				if (source.equalsIgnoreCase(name))
+				{
+					return true;
+				}
+			}
+			return false;
 		}
 
 		public boolean isXpGoal()

@@ -653,7 +653,7 @@ public class BingoApiClient
 		});
 	}
 
-	/** One participant's progress in a SOTW/BOTW competition. */
+	/** One participant's progress in a weekly (SOTW/BOTW/ROTW) competition. */
 	public static class EventParticipation
 	{
 		public Player player;
@@ -671,7 +671,7 @@ public class BingoApiClient
 		}
 	}
 
-	/** One SOTW/BOTW competition, with every participant's progress. */
+	/** One weekly (SOTW/BOTW/ROTW) competition, with every participant's progress. */
 	public static class EventCompetition
 	{
 		public String title;
@@ -683,6 +683,11 @@ public class BingoApiClient
 		 *  and this plugin both already have to agree on for tile icons,
 		 *  rather than this plugin keeping a second copy of it. */
 		public String metricType;
+
+		/** "SOTW", "BOTW", "ROTW", ... - taken from the competition's title
+		 *  server-side, so a new kind of weekly event needs no plugin release.
+		 *  Null from a site version that predates this field. */
+		public String label;
 
 		/** ISO instant; only meaningful for an ongoing or upcoming competition. */
 		public String startsAt;
@@ -718,7 +723,7 @@ public class BingoApiClient
 	}
 
 	/**
-	 * The RuneLite plugin's `!event` chat command: whichever SOTW/BOTW
+	 * The RuneLite plugin's `!event` chat command: whichever SOTW/BOTW/ROTW
 	 * competition(s) the clan currently has ongoing (or the next upcoming one,
 	 * if none are), with every participant's progress. Public data, same
 	 * reasoning as fetchLiveStreams above - no plugin key needed or sent.
